@@ -1,0 +1,66 @@
+# ---- STM32 build outputs ----
+*.o
+*.obj
+*.d
+*.su
+*.cyclo
+*.elf
+*.axf
+*.bin
+*.hex
+*.srec
+*.map
+*.lst
+*.list
+*.a
+*.out
+
+# Build directories (CubeIDE / CMake / Make)
+Debug/
+Release/
+build/
+cmake-build-*/
+
+# ---- IAR EWARM (project uses EWARM/) ----
+desk-bot/EWARM/settings/
+desk-bot/EWARM/*/Exe/
+desk-bot/EWARM/*/List/
+desk-bot/EWARM/*/Obj/
+desk-bot/EWARM/*/BrowseInfo/
+*.dep
+*.ewt
+*.dnx
+*.pbd
+*.pbi
+*.browse
+*.bak
+
+# ---- Keil MDK (in case it's generated) ----
+desk-bot/MDK-ARM/**/*.uvguix.*
+desk-bot/MDK-ARM/RTE/
+desk-bot/MDK-ARM/*/
+
+# ---- STM32CubeIDE / Eclipse ----
+.metadata/
+.settings/
+RemoteSystemsTempFiles/
+*.launch
+
+# ---- STM32CubeMX ----
+# Keep .ioc and .mxproject; ignore backups/temp
+*.ioc.bak
+.mxproject.bak
+
+# ---- Debugger / tooling ----
+*.jlink
+JLinkLog.txt
+.vscode/
+.cache/
+compile_commands.json
+
+# ---- OS / editor ----
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~
