@@ -6,7 +6,8 @@ Name = desk-bot
 Target MCU = STM32F401RET6
 Board = NUCLEO-F401RE (user-confirmed; revision unknown; `desk-bot/desk-bot.ioc` still says `board=custom`)
 Toolchain = GNU Arm Embedded (`arm-none-eabi-gcc`), CMake, Ninja
-Toolchain Path = `arm-none-eabi-gcc` not found on PATH during discovery; no absolute path verified
+Toolchain Path = `arm-none-ea
+bi-gcc` not found on PATH during discovery; no \absolute path verified
 Debug Interface = st-link
 RTOS / SDK = FreeRTOS via CMSIS-RTOS v2; STM32Cube FW_F4 v1.28.3 / CubeMX 6.16.1
 Project Summary = A FreeRTOS-based desk pet intended to hide when approached; sensor and servo behavior is described but not implemented in the current default-task firmware.
