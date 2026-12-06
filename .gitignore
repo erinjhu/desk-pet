@@ -64,3 +64,8 @@ Thumbs.db
 desktop.ini
 *.swp
 *~
+
+# ---- Embedder (local/user-specific state and caches) ----
+.embedder/bootstrap-context-*.enc
+.embedder/workspace-selection-*.json
+.embedder/svd-cache/
