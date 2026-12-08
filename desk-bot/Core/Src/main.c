@@ -29,7 +29,11 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-
+typedef enum
+{
+  APP_STATE_RUNNING = 0,
+  APP_STATE_PAUSED
+} AppState_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -37,6 +41,8 @@
 #define SERVO_MIN_US 1000
 #define SERVO_MAX_US 2000
 #define SERVO_STEP_US 25
+#define BUTTON_DEBOUNCE_MS 25U
+#define BUTTON_RELEASE_POLL_MS 10U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -63,6 +69,12 @@ static const osThreadAttr_t heartbeatTask_attributes = {
   .priority = (osPriority_t) osPriorityNormal,
 };
 static osMutexId_t uartMutexHandle;
+static osMutexId_t appControlMutexHandle;
+static AppState_t appState = APP_STATE_RUNNING;
+static TaskHandle_t buttonTaskHandle = NULL;
+static TaskHandle_t heartbeatTaskHandle = NULL;
+static TaskHandle_t servoTaskHandle = NULL;
+static volatile BaseType_t buttonTaskReady = pdFALSE;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -75,6 +87,10 @@ void StartDefaultTask(void *argument);
 /* USER CODE BEGIN PFP */
 static void HeartbeatTask(void *argument);
 static void ServoSweepTask(void *argument);
+static void ButtonControlTask(void *argument);
+static void TogglePauseState(void);
+static void WaitForStableButtonRelease(void);
+static void WaitForWorker(AppState_t state, uint32_t intervalMs);
 static HAL_StatusTypeDef UART_TransmitLocked(const uint8_t *data, uint16_t size);
 /* USER CODE END PFP */
 
@@ -115,7 +131,10 @@ int main(void)
   MX_USART2_UART_Init();
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
-  HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
+  if (HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1) != HAL_OK)
+  {
+    Error_Handler();
+  }
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -123,7 +142,8 @@ int main(void)
 
   /* USER CODE BEGIN RTOS_MUTEX */
   uartMutexHandle = osMutexNew(NULL);
-  if (uartMutexHandle == NULL)
+  appControlMutexHandle = osMutexNew(NULL);
+  if ((uartMutexHandle == NULL) || (appControlMutexHandle == NULL))
   {
     Error_Handler();
   }
@@ -150,7 +170,16 @@ int main(void)
   {
     Error_Handler();
   }
-  xTaskCreate(ServoSweepTask, "ServoSweep", 256, NULL, tskIDLE_PRIORITY + 1, NULL);
+  if (xTaskCreate(ButtonControlTask, "ButtonControl", 256, NULL,
+                  tskIDLE_PRIORITY + 2, &buttonTaskHandle) != pdPASS)
+  {
+    Error_Handler();
+  }
+  if (xTaskCreate(ServoSweepTask, "ServoSweep", 256, NULL,
+                  tskIDLE_PRIORITY + 1, &servoTaskHandle) != pdPASS)
+  {
+    Error_Handler();
+  }
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -319,10 +348,17 @@ static void MX_GPIO_Init(void)
   /* USER CODE END MX_GPIO_Init_1 */
 
   /* GPIO Ports Clock Enable */
+  __HAL_RCC_GPIOC_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin : PC13 */
+  GPIO_InitStruct.Pin = GPIO_PIN_13;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
   /*Configure GPIO pin : PA5 */
   GPIO_InitStruct.Pin = GPIO_PIN_5;
@@ -330,6 +366,10 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  /* EXTI interrupt init*/
+  HAL_NVIC_SetPriority(EXTI15_10_IRQn, 5, 0);
+  HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
@@ -355,50 +395,217 @@ static HAL_StatusTypeDef UART_TransmitLocked(const uint8_t *data, uint16_t size)
   return status;
 }
 
+static void WaitForWorker(AppState_t state, uint32_t intervalMs)
+{
+  TickType_t waitTicks = portMAX_DELAY;
+
+  if (state == APP_STATE_RUNNING)
+  {
+    waitTicks = pdMS_TO_TICKS(intervalMs);
+  }
+  (void)ulTaskNotifyTake(pdTRUE, waitTicks);
+}
+
+static void WaitForStableButtonRelease(void)
+{
+  for (;;)
+  {
+    while (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_RESET)
+    {
+      vTaskDelay(pdMS_TO_TICKS(BUTTON_RELEASE_POLL_MS));
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(BUTTON_DEBOUNCE_MS));
+    if (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_SET)
+    {
+      return;
+    }
+  }
+}
+
+static void TogglePauseState(void)
+{
+  static const uint8_t pausedMessage[] = "PAUSED\r\n";
+  static const uint8_t resumedMessage[] = "RESUMED\r\n";
+  const uint8_t *message;
+  uint16_t messageLength;
+  HAL_StatusTypeDef timerStatus;
+  HAL_StatusTypeDef uartStatus = HAL_ERROR;
+
+  if (osMutexAcquire(appControlMutexHandle, osWaitForever) != osOK)
+  {
+    Error_Handler();
+    return;
+  }
+
+  if (appState == APP_STATE_RUNNING)
+  {
+    timerStatus = HAL_TIM_PWM_Stop(&htim3, TIM_CHANNEL_1);
+    message = pausedMessage;
+    messageLength = (uint16_t)(sizeof(pausedMessage) - 1U);
+    if (timerStatus == HAL_OK)
+    {
+      appState = APP_STATE_PAUSED;
+    }
+  }
+  else
+  {
+    timerStatus = HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
+    message = resumedMessage;
+    messageLength = (uint16_t)(sizeof(resumedMessage) - 1U);
+    if (timerStatus == HAL_OK)
+    {
+      appState = APP_STATE_RUNNING;
+    }
+  }
+
+  if (timerStatus == HAL_OK)
+  {
+    uartStatus = UART_TransmitLocked(message, messageLength);
+    if (heartbeatTaskHandle != NULL)
+    {
+      (void)xTaskNotifyGive(heartbeatTaskHandle);
+    }
+    if (servoTaskHandle != NULL)
+    {
+      (void)xTaskNotifyGive(servoTaskHandle);
+    }
+  }
+
+  if (osMutexRelease(appControlMutexHandle) != osOK)
+  {
+    Error_Handler();
+  }
+  if ((timerStatus != HAL_OK) || (uartStatus != HAL_OK))
+  {
+    Error_Handler();
+  }
+}
+
+static void ButtonControlTask(void *argument)
+{
+  const TickType_t debounceTicks = pdMS_TO_TICKS(BUTTON_DEBOUNCE_MS);
+
+  (void)argument;
+  WaitForStableButtonRelease();
+  buttonTaskReady = pdTRUE;
+
+  for (;;)
+  {
+    (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    while (ulTaskNotifyTake(pdTRUE, debounceTicks) > 0U)
+    {
+    }
+
+    if (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_RESET)
+    {
+      TogglePauseState();
+      WaitForStableButtonRelease();
+    }
+  }
+}
+
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+  BaseType_t higherPriorityTaskWoken = pdFALSE;
+
+  if ((GPIO_Pin == GPIO_PIN_13) &&
+      (buttonTaskReady != pdFALSE) &&
+      (buttonTaskHandle != NULL))
+  {
+    vTaskNotifyGiveFromISR(buttonTaskHandle, &higherPriorityTaskWoken);
+    portYIELD_FROM_ISR(higherPriorityTaskWoken);
+  }
+}
+
 static void HeartbeatTask(void *argument)
 {
   static const uint8_t heartbeatMessage[] = "Heartbeat\r\n";
+  AppState_t state;
+  HAL_StatusTypeDef uartStatus;
 
   (void)argument;
+  if (osMutexAcquire(appControlMutexHandle, osWaitForever) != osOK)
+  {
+    Error_Handler();
+  }
+  heartbeatTaskHandle = xTaskGetCurrentTaskHandle();
+  if (osMutexRelease(appControlMutexHandle) != osOK)
+  {
+    Error_Handler();
+  }
+
   for (;;)
   {
-    HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_5);
-    if (UART_TransmitLocked(heartbeatMessage,
-                            (uint16_t)(sizeof(heartbeatMessage) - 1U)) != HAL_OK)
+    if (osMutexAcquire(appControlMutexHandle, osWaitForever) != osOK)
     {
       Error_Handler();
     }
-    vTaskDelay(pdMS_TO_TICKS(500U));
+    state = appState;
+    uartStatus = HAL_OK;
+    if (state == APP_STATE_RUNNING)
+    {
+      HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_5);
+      uartStatus = UART_TransmitLocked(heartbeatMessage,
+                                       (uint16_t)(sizeof(heartbeatMessage) - 1U));
+    }
+    if (osMutexRelease(appControlMutexHandle) != osOK)
+    {
+      Error_Handler();
+    }
+    if (uartStatus != HAL_OK)
+    {
+      Error_Handler();
+    }
+
+    WaitForWorker(state, 500U);
   }
 }
+
 static void ServoSweepTask(void *argument)
 {
   uint32_t pulse_us = SERVO_MIN_US;
   int32_t step_us = SERVO_STEP_US;
+  AppState_t state;
   char buf[32];
+
+  (void)argument;
   for (;;)
   {
-    __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, pulse_us);
-
-    int len = snprintf(buf, sizeof(buf), "PWM value: %lu us\r\n",
-                       (unsigned long)pulse_us);
-    if (len > 0)
+    if (osMutexAcquire(appControlMutexHandle, osWaitForever) != osOK)
     {
-      uint16_t tx_len = (len < (int)sizeof(buf)) ? (uint16_t)len : (uint16_t)(sizeof(buf) - 1U);
-      (void)UART_TransmitLocked((const uint8_t *)buf, tx_len);
+      Error_Handler();
+    }
+    state = appState;
+    if (state == APP_STATE_RUNNING)
+    {
+      __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, pulse_us);
+
+      int len = snprintf(buf, sizeof(buf), "PWM value: %lu us\r\n",
+                         (unsigned long)pulse_us);
+      if (len > 0)
+      {
+        uint16_t tx_len = (len < (int)sizeof(buf)) ? (uint16_t)len : (uint16_t)(sizeof(buf) - 1U);
+        (void)UART_TransmitLocked((const uint8_t *)buf, tx_len);
+      }
+
+      if (pulse_us >= SERVO_MAX_US)
+      {
+        step_us = -SERVO_STEP_US;
+      }
+      else if (pulse_us <= SERVO_MIN_US)
+      {
+        step_us = SERVO_STEP_US;
+      }
+
+      pulse_us = (uint32_t)((int32_t)pulse_us + step_us);
+    }
+    if (osMutexRelease(appControlMutexHandle) != osOK)
+    {
+      Error_Handler();
     }
 
-    if (pulse_us >= SERVO_MAX_US)
-    {
-      step_us = -SERVO_STEP_US;
-    }
-    else if (pulse_us <= SERVO_MIN_US)
-    {
-      step_us = SERVO_STEP_US;
-    }
-
-    pulse_us = (uint32_t)((int32_t)pulse_us + step_us);
-    vTaskDelay(pdMS_TO_TICKS(50U));
+    WaitForWorker(state, 50U);
   }
 }
 /* USER CODE END 4 */
