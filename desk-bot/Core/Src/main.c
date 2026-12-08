@@ -24,6 +24,7 @@
 /* USER CODE BEGIN Includes */
 #include "FreeRTOS.h"
 #include "task.h"
+#include "stdio.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -33,7 +34,9 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+#define SERVO_MIN_US 1000
+#define SERVO_MAX_US 2000
+#define SERVO_STEP_US 25
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -42,6 +45,8 @@
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
+TIM_HandleTypeDef htim3;
+
 UART_HandleTypeDef huart2;
 
 /* Definitions for defaultTask */
@@ -57,16 +62,20 @@ static const osThreadAttr_t heartbeatTask_attributes = {
   .stack_size = 512U,
   .priority = (osPriority_t) osPriorityNormal,
 };
+static osMutexId_t uartMutexHandle;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_USART2_UART_Init(void);
+static void MX_TIM3_Init(void);
 void StartDefaultTask(void *argument);
 
 /* USER CODE BEGIN PFP */
 static void HeartbeatTask(void *argument);
+static void ServoSweepTask(void *argument);
+static HAL_StatusTypeDef UART_TransmitLocked(const uint8_t *data, uint16_t size);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -104,15 +113,20 @@ int main(void)
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
   MX_USART2_UART_Init();
+  MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
-
+  HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
   /* USER CODE END 2 */
 
   /* Init scheduler */
   osKernelInitialize();
 
   /* USER CODE BEGIN RTOS_MUTEX */
-  /* add mutexes, ... */
+  uartMutexHandle = osMutexNew(NULL);
+  if (uartMutexHandle == NULL)
+  {
+    Error_Handler();
+  }
   /* USER CODE END RTOS_MUTEX */
 
   /* USER CODE BEGIN RTOS_SEMAPHORES */
@@ -136,6 +150,7 @@ int main(void)
   {
     Error_Handler();
   }
+  xTaskCreate(ServoSweepTask, "ServoSweep", 256, NULL, tskIDLE_PRIORITY + 1, NULL);
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -197,6 +212,65 @@ void SystemClock_Config(void)
   {
     Error_Handler();
   }
+}
+
+/**
+  * @brief TIM3 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM3_Init(void)
+{
+
+  /* USER CODE BEGIN TIM3_Init 0 */
+
+  /* USER CODE END TIM3_Init 0 */
+
+  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+  TIM_OC_InitTypeDef sConfigOC = {0};
+
+  /* USER CODE BEGIN TIM3_Init 1 */
+
+  /* USER CODE END TIM3_Init 1 */
+  htim3.Instance = TIM3;
+  htim3.Init.Prescaler = 15;
+  htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim3.Init.Period = 19999;
+  htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_ENABLE;
+  if (HAL_TIM_Base_Init(&htim3) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  if (HAL_TIM_ConfigClockSource(&htim3, &sClockSourceConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_TIM_PWM_Init(&htim3) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim3, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sConfigOC.OCMode = TIM_OCMODE_PWM1;
+  sConfigOC.Pulse = 0;
+  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+  if (HAL_TIM_PWM_ConfigChannel(&htim3, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM3_Init 2 */
+
+  /* USER CODE END TIM3_Init 2 */
+  HAL_TIM_MspPostInit(&htim3);
+
 }
 
 /**
@@ -263,6 +337,24 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+static HAL_StatusTypeDef UART_TransmitLocked(const uint8_t *data, uint16_t size)
+{
+  HAL_StatusTypeDef status;
+
+  if ((uartMutexHandle == NULL) || (osMutexAcquire(uartMutexHandle, osWaitForever) != osOK))
+  {
+    return HAL_ERROR;
+  }
+
+  status = HAL_UART_Transmit(&huart2, data, size, 100U);
+  if (osMutexRelease(uartMutexHandle) != osOK)
+  {
+    return HAL_ERROR;
+  }
+
+  return status;
+}
+
 static void HeartbeatTask(void *argument)
 {
   static const uint8_t heartbeatMessage[] = "Heartbeat\r\n";
@@ -271,12 +363,42 @@ static void HeartbeatTask(void *argument)
   for (;;)
   {
     HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_5);
-    if (HAL_UART_Transmit(&huart2, heartbeatMessage,
-                          (uint16_t)(sizeof(heartbeatMessage) - 1U), 100U) != HAL_OK)
+    if (UART_TransmitLocked(heartbeatMessage,
+                            (uint16_t)(sizeof(heartbeatMessage) - 1U)) != HAL_OK)
     {
       Error_Handler();
     }
     vTaskDelay(pdMS_TO_TICKS(500U));
+  }
+}
+static void ServoSweepTask(void *argument)
+{
+  uint32_t pulse_us = SERVO_MIN_US;
+  int32_t step_us = SERVO_STEP_US;
+  char buf[32];
+  for (;;)
+  {
+    __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, pulse_us);
+
+    int len = snprintf(buf, sizeof(buf), "PWM value: %lu us\r\n",
+                       (unsigned long)pulse_us);
+    if (len > 0)
+    {
+      uint16_t tx_len = (len < (int)sizeof(buf)) ? (uint16_t)len : (uint16_t)(sizeof(buf) - 1U);
+      (void)UART_TransmitLocked((const uint8_t *)buf, tx_len);
+    }
+
+    if (pulse_us >= SERVO_MAX_US)
+    {
+      step_us = -SERVO_STEP_US;
+    }
+    else if (pulse_us <= SERVO_MIN_US)
+    {
+      step_us = SERVO_STEP_US;
+    }
+
+    pulse_us = (uint32_t)((int32_t)pulse_us + step_us);
+    vTaskDelay(pdMS_TO_TICKS(50U));
   }
 }
 /* USER CODE END 4 */
